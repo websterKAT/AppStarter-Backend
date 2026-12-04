@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  api:
+    name: Build and test lambdas/api
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lambdas/api
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: lambdas/api/go.mod
+          cache-dependency-path: lambdas/api/go.sum
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Verify go.mod is tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - run: go vet ./...
+
+      # openapi_test.go runs here too: a route missing from docs/openapi.yaml, or a
+      # documented route that does not exist, fails the build.
+      - run: go test ./... -race -cover
+
+      - name: Build the Lambda binary
+        env:
+          GOOS: linux
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: go build -o /dev/null .
+
+  terraform:
+    name: Check terraform/
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive
+
+      # -backend=false: validation needs the providers but not the state, so this runs
+      # without AWS credentials.
+      - name: Validate
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate

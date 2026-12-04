@@ -1,0 +1,46 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Compiled Lambda artifacts
+bootstrap
+main
+*.zip
+
+# Code coverage profiles and other test artifacts
+*.out
+coverage.*
+*.coverprofile
+profile.cov
+
+# Go workspace file
+go.work
+go.work.sum
+
+# Secrets: never commit any of these (see README, Secrets).
+.env
+*firebase-adminsdk*.json
+play-service-account.json
+play-rtdn-secret.txt
+lambda-env.json
+-env.json
+
+# Terraform working files and state. State holds resource details; keep it local or in
+# the S3 backend, never in git.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+terraform.tfvars
+*.auto.tfvars
+
+# Editor/IDE
+.idea/
+.DS_Store

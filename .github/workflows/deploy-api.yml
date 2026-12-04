@@ -1,0 +1,124 @@
+name: Deploy API
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "lambdas/api/**"
+      - ".github/workflows/deploy-api.yml"
+  workflow_dispatch:
+
+# id-token is what lets the job fetch an OIDC token and assume the AWS role.
+# Without it there is no way to authenticate and no long-lived keys are needed.
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-api
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and deploy lambdas/api
+    runs-on: ubuntu-latest
+    # Required for the vars context to see the prod environment's variables. It also
+    # puts "environment:prod" in the OIDC subject claim, which the deploy role's trust
+    # policy (terraform/main.tf) requires.
+    environment: prod
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: lambdas/api/go.mod
+          cache-dependency-path: lambdas/api/go.sum
+
+      - name: Test before deploying
+        working-directory: lambdas/api
+        run: go test ./...
+
+      - name: Check required variables
+        env:
+          ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          DEPLOY_REGION: ${{ vars.AWS_REGION }}
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+        run: |
+          missing=""
+          if [ -z "$ROLE_ARN" ]; then missing="$missing AWS_DEPLOY_ROLE_ARN"; fi
+          if [ -z "$DEPLOY_REGION" ]; then missing="$missing AWS_REGION"; fi
+          if [ -z "$FUNCTION_NAME" ]; then missing="$missing LAMBDA_FUNCTION_NAME"; fi
+
+          if [ -n "$missing" ]; then
+            echo "Missing variables:$missing"
+            echo "Add them under Settings > Environments > prod (or Settings > Secrets and variables > Actions), on the Variables tab."
+            echo "They must be Variables, not Secrets: the vars context cannot read secrets."
+            exit 1
+          fi
+
+      - name: Assume AWS deploy role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: github-deploy-api-${{ github.run_id }}
+
+      - name: Read the deployed function's architecture
+        id: arch
+        env:
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+        run: |
+          lambda_arch=$(aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --query 'Architectures[0]' --output text)
+
+          # Lambda reports arm64/x86_64; Go wants arm64/amd64.
+          if [ "$lambda_arch" = "arm64" ]; then
+            goarch=arm64
+          elif [ "$lambda_arch" = "x86_64" ]; then
+            goarch=amd64
+          else
+            echo "Unexpected Lambda architecture: $lambda_arch"
+            exit 1
+          fi
+
+          echo "goarch=$goarch" >> "$GITHUB_OUTPUT"
+          echo "Building for $lambda_arch (GOARCH=$goarch)"
+
+      - name: Build bootstrap
+        working-directory: lambdas/api
+        env:
+          GOOS: linux
+          GOARCH: ${{ steps.arch.outputs.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags="-s -w" -o bootstrap .
+          zip -j "$RUNNER_TEMP/deploy.zip" bootstrap
+
+      - name: Update function code
+        env:
+          FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+        run: |
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --zip-file "fileb://$RUNNER_TEMP/deploy.zip" \
+            --no-cli-pager \
+            --query 'LastModified'
+
+          aws lambda wait function-updated-v2 --function-name "$FUNCTION_NAME"
+
+      - name: Smoke test
+        if: vars.API_BASE_URL != ''
+        run: |
+          for attempt in 1 2 3; do
+            if curl --fail --silent --show-error --max-time 20 \
+                 "${{ vars.API_BASE_URL }}/health" | tee /dev/stderr | grep -q '"ok"'; then
+              echo "Health check passed"
+              exit 0
+            fi
+            echo "Attempt $attempt failed; retrying to allow for a cold start"
+            sleep 5
+          done
+          echo "Health check failed after the deploy"
+          exit 1

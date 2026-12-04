@@ -1,0 +1,721 @@
+openapi: 3.0.3
+
+info:
+  title: AppStarter API
+  version: 1.0.0
+  description: |
+    Backend for an AppStarter-based app: Go on AWS Lambda behind an API Gateway HTTP API,
+    DynamoDB (single table) for storage, Firebase for sign-in, Google Play for billing.
+
+    Authentication is handled by Firebase on the client. The client signs in with
+    Firebase, then sends the resulting ID token as `Authorization: Bearer <token>`.
+    This API only verifies tokens; it has no login or signup endpoint.
+
+    Firebase ID tokens expire after one hour.
+
+    Every error has the shape `{"error": "<message>"}`. The message is written for
+    developers; clients show their own wording, chosen by status code.
+
+    Routes have one of four access levels, enforced by the router
+    (`lambdas/api/main.go`):
+
+    - **public**: no token (`security: []` below).
+    - **signed in**: a valid token, nothing more.
+    - **onboarding**: open until the onboarding wizard is finished, paid after that.
+    - **paid** (the default): a valid token and a live subscription, otherwise `402`.
+
+servers:
+  - url: https://REPLACE_ME.execute-api.us-east-1.amazonaws.com
+    description: Production (the `api_url` Terraform output)
+
+security:
+  - firebaseIdToken: []
+
+tags:
+  - name: System
+    description: Unauthenticated operational endpoints.
+  - name: Account
+    description: Session bootstrap, the onboarding wizard, and account deletion.
+  - name: Items
+    description: The sample CRUD resource. Copy it for your own entities.
+  - name: Subscription
+    description: Google Play billing, entitlement, and the store's notifications.
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Health check
+      description: Public. Used to smoke-test a deployment.
+      security: []
+      responses:
+        "200":
+          description: The service is running.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /me:
+    get:
+      tags: [Account]
+      summary: Session bootstrap
+      description: |
+        Signed in. Answers the two questions the client must settle before it can show
+        anything: how far through onboarding the user got, and whether their subscription
+        entitles them to the app.
+
+        A user without a profile is a normal state, not an error, so this returns 200
+        with `initialized: false` rather than a 404.
+      responses:
+        "200":
+          description: The caller's identity, onboarding state and entitlement.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [uid, email, initialized, initializationStep, profile, subscription]
+                properties:
+                  uid:
+                    type: string
+                    description: Firebase UID. Scopes every item this user owns.
+                  email:
+                    type: string
+                    format: email
+                  initialized:
+                    type: boolean
+                    description: True once the last onboarding step has been saved.
+                  initializationStep:
+                    type: integer
+                    minimum: 0
+                    maximum: 2
+                    description: |
+                      The last onboarding step completed: 0 = nothing saved,
+                      1 = profile (`POST /profile`), 2 = preferences (`PUT /preferences`).
+                  profile:
+                    nullable: true
+                    allOf:
+                      - $ref: "#/components/schemas/Profile"
+                    description: Null until the first onboarding step is saved.
+                  subscription:
+                    $ref: "#/components/schemas/SubscriptionView"
+              examples:
+                notInitialized:
+                  summary: Before onboarding
+                  value:
+                    uid: Ts3l2kXulFOryEA5OpVZMXyXwe32
+                    email: user@example.com
+                    initialized: false
+                    initializationStep: 0
+                    profile: null
+                    subscription:
+                      status: NONE
+                      hasAccess: false
+                      complimentary: false
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [Account]
+      summary: Delete the account
+      description: |
+        Signed in, whatever the billing state: Google Play requires account deletion to
+        stay reachable. Erases every item under the user's partition, then the Firebase
+        identity. Safe to repeat: a second call on an erased account reports
+        `itemsDeleted: 0`.
+
+        It does not cancel a Google Play subscription; only the buyer can, in Play.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: string
+                  enum: [DELETE]
+                  description: Must be the literal `DELETE`, so a stray bare DELETE cannot wipe an account.
+      responses:
+        "200":
+          description: The account is gone.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                    example: true
+                  itemsDeleted:
+                    type: integer
+                    example: 12
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /profile:
+    post:
+      tags: [Account]
+      summary: Onboarding step 1, the profile
+      description: |
+        Onboarding access. Creates the PROFILE item (201) at step 1. Sending it again
+        while onboarding is unfinished updates the stored answers (200), so the user can
+        walk back through the wizard. Once onboarding is finished it is a 409; use
+        `PATCH /profile` instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [displayName]
+              properties:
+                displayName:
+                  type: string
+                  minLength: 1
+                  maxLength: 60
+                  description: Trimmed before it is stored.
+      responses:
+        "200":
+          description: An unfinished profile was updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileEnvelope"
+        "201":
+          description: The profile was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      tags: [Account]
+      summary: Edit the profile
+      description: Paid. The settings-screen edit, available once onboarding is finished.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                displayName:
+                  type: string
+                  minLength: 1
+                  maxLength: 60
+      responses:
+        "200":
+          description: The updated profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /preferences:
+    put:
+      tags: [Account]
+      summary: Onboarding step 2, preferences
+      description: |
+        Onboarding access: open until onboarding is finished, paid after that. Saving it
+        finishes onboarding (`initializationStep` becomes 2). After that it is the
+        settings-screen edit for the same fields. 404 if step 1 was never saved.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [goal]
+              properties:
+                goal:
+                  type: string
+                  maxLength: 200
+                  description: What the user wants from the app. May be empty. Trimmed before it is stored.
+      responses:
+        "200":
+          description: The updated profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProfileEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /items:
+    get:
+      tags: [Items]
+      summary: List items
+      description: Paid. The caller's active items, newest first, one page at a time.
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: cursor
+          in: query
+          description: The previous page's `nextCursor`. Opaque; pass it back unchanged.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: One page of items.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, nextCursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Item"
+                  nextCursor:
+                    type: string
+                    nullable: true
+                    description: Null on the last page.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags: [Items]
+      summary: Create an item
+      description: Paid.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                notes:
+                  type: string
+                  maxLength: 2000
+      responses:
+        "201":
+          description: The new item.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /items/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ItemId"
+    get:
+      tags: [Items]
+      summary: Get one item
+      description: Paid. 404 if it does not exist, belongs to someone else, or was deleted.
+      responses:
+        "200":
+          description: The item.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      tags: [Items]
+      summary: Edit an item
+      description: |
+        Paid. Send at least one of `title`, `notes`, `done`. Send `version` (the value you
+        last read) to refuse the edit with 409 if someone changed the item since.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                  minLength: 1
+                  maxLength: 120
+                notes:
+                  type: string
+                  maxLength: 2000
+                done:
+                  type: boolean
+                version:
+                  type: integer
+                  minimum: 1
+      responses:
+        "200":
+          description: The updated item.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags: [Items]
+      summary: Delete an item
+      description: Paid. A soft delete (`isActive` false); it disappears from every read.
+      responses:
+        "200":
+          description: The item as it was deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Item"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          $ref: "#/components/responses/PaymentRequired"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /subscription:
+    get:
+      tags: [Subscription]
+      summary: Subscription state
+      description: |
+        Signed in. The stored state, kept current by Play's notifications. It does not
+        call Google Play, so it answers immediately.
+      responses:
+        "200":
+          description: The caller's entitlement.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /subscription/verify:
+    post:
+      tags: [Subscription]
+      summary: Verify a Google Play purchase
+      description: |
+        Signed in. Asks Google Play what the token is, acknowledges it if Play is still
+        waiting (Play refunds a purchase left unacknowledged for three days), and stores
+        the result. The purchase must carry the caller's uid as its obfuscated account id,
+        or it is refused with 403. Safe to call again for the same token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [purchaseToken]
+              properties:
+                purchaseToken:
+                  type: string
+      responses:
+        "200":
+          description: The entitlement after verification.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /webhooks/play:
+    post:
+      tags: [Subscription]
+      summary: Google Play Real-time Developer Notifications
+      description: |
+        Public: called by Google Pub/Sub push, guarded by `?token=<PLAY_RTDN_SECRET>`.
+        Answers 200 to anything a retry could not fix, so Pub/Sub does not retry it for
+        days; only a failure a retry could fix is a 5xx.
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: object
+                  properties:
+                    data:
+                      type: string
+                      format: byte
+                    messageId:
+                      type: string
+      responses:
+        "200":
+          description: Applied, or deliberately ignored.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok, ignored]
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  securitySchemes:
+    firebaseIdToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: A Firebase ID token. The `Bearer` scheme is matched case-sensitively.
+
+  parameters:
+    ItemId:
+      name: id
+      in: path
+      required: true
+      description: The `itemId` returned when the item was created.
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    Profile:
+      type: object
+      properties:
+        entityType:
+          type: string
+          example: profile
+        email:
+          type: string
+        displayName:
+          type: string
+        goal:
+          type: string
+        initializationStep:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        isActive:
+          type: boolean
+        version:
+          type: integer
+
+    ProfileEnvelope:
+      type: object
+      required: [profile]
+      properties:
+        profile:
+          $ref: "#/components/schemas/Profile"
+
+    Item:
+      type: object
+      required: [itemId, title, notes, done, createdAt, updatedAt, version]
+      properties:
+        entityType:
+          type: string
+          example: item
+        itemId:
+          type: string
+          format: uuid
+          description: A UUIDv7, so items sort by creation time.
+        title:
+          type: string
+        notes:
+          type: string
+        done:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        isActive:
+          type: boolean
+        version:
+          type: integer
+          description: Starts at 1 and goes up by one on every write.
+
+    SubscriptionView:
+      type: object
+      required: [status, hasAccess, complimentary]
+      description: |
+        `hasAccess` is the server's decision and the only field a client may use to
+        decide whether the app unlocks.
+      properties:
+        status:
+          type: string
+          description: |
+            Google Play's subscription state without its `SUBSCRIPTION_STATE_` prefix, or
+            `NONE` for a user who has never subscribed.
+          enum: [NONE, ACTIVE, CANCELED, IN_GRACE_PERIOD, ON_HOLD, PAUSED, PENDING, EXPIRED]
+        hasAccess:
+          type: boolean
+        complimentary:
+          type: boolean
+          description: Access comes from a hand-made COMPLIMENTARY grant, not a purchase.
+        isTrial:
+          type: boolean
+        autoRenewing:
+          type: boolean
+        currentPeriodEnd:
+          type: string
+          format: date-time
+        productId:
+          type: string
+        basePlanId:
+          type: string
+          description: The Play Console base plan, e.g. `monthly` or `annual`.
+
+    SubscriptionEnvelope:
+      type: object
+      required: [subscription]
+      properties:
+        subscription:
+          $ref: "#/components/schemas/SubscriptionView"
+
+  responses:
+    BadRequest:
+      description: The request was malformed or failed validation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing, malformed, expired or revoked token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: unauthorized
+    PaymentRequired:
+      description: |
+        The subscription is not live. Clients answer this by showing the paywall rather
+        than an error.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: an active subscription is required
+    Forbidden:
+      description: The caller may not do this.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: No such resource for this user.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: The resource is not in a state that allows this.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: Something failed on the server. The message is always generic.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: internal error
